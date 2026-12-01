@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#10151c">
+    <title>Edge Failover Simulator</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">EF</div>
+          <div>
+            <p class="eyebrow">COSC 5756</p>
+            <h1>Edge Failover</h1>
+          </div>
+        </div>
+
+        <section class="control-section">
+          <p class="section-label">SIMULATION</p>
+          <div class="button-row">
+            <button id="start-button" class="button button-primary">Start</button>
+            <button id="pause-button" class="button button-secondary">Pause</button>
+          </div>
+          <button id="reset-button" class="button button-quiet button-full">Reset simulation</button>
+          <label class="field-label" for="speed-input">
+            Tick speed <span id="speed-value">0.12 s</span>
+          </label>
+          <input id="speed-input" type="range" min="0.05" max="0.5" step="0.01" value="0.12">
+          <div class="range-labels"><span>Fast</span><span>Slow</span></div>
+        </section>
+
+        <section class="control-section">
+          <p class="section-label">FAULT INJECTION</p>
+          <label class="field-label" for="node-select">Edge server</label>
+          <select id="node-select">
+            <option value="0">Edge Server 0</option>
+            <option value="1">Edge Server 1</option>
+            <option value="2">Edge Server 2</option>
+            <option value="3">Edge Server 3</option>
+            <option value="4">Edge Server 4</option>
+            <option value="5">Edge Server 5</option>
+            <option value="6">Edge Server 6</option>
+            <option value="7">Edge Server 7</option>
+          </select>
+          <button id="crash-button" class="button button-danger button-full">Crash selected server</button>
+          <button id="surge-button" class="button button-warning button-full">Traffic surge · 20 slots</button>
+          <button id="combo-button" class="button button-danger-outline button-full">Combo crisis · Node 0 + surge</button>
+        </section>
+
+        <section class="control-section exports">
+          <p class="section-label">DATA EXPORT</p>
+          <button id="live-export-button" class="button button-secondary button-full" disabled>Export live metrics CSV</button>
+          <button id="png-export-button" class="button button-secondary button-full" disabled>Download graphs PNG</button>
+          <button id="batch-export-button" class="button button-secondary button-full">Generate scenario CSVs</button>
+          <p class="helper-text">Creates baseline, single-crash, and combo-crisis datasets (100 slots each).</p>
+        </section>
+        <p class="sidebar-footnote">Local simulator · Python-powered models</p>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">MODULAR LIVE COMPARISON</p>
+            <h2>Resilience dashboard</h2>
+            <p class="subtitle">Compare routing strategies during edge failures and traffic surges.</p>
+          </div>
+          <div id="run-status" class="run-status">
+            <span class="status-dot"></span>
+            <span id="run-status-text">Paused</span>
+          </div>
+        </header>
+
+        <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
+        <section class="overview-grid" aria-label="Simulation overview">
+          <article class="overview-card">
+            <span class="overview-label">TIME SLOT</span>
+            <strong id="tick-value">0</strong>
+            <span class="overview-foot">Simulation progress</span>
+          </article>
+          <article class="overview-card">
+            <span class="overview-label">TRAFFIC LOAD</span>
+            <strong id="traffic-value">Normal</strong>
+            <span id="traffic-foot" class="overview-foot">Arrival rate λ = 4.0</span>
+          </article>
+          <article class="overview-card">
+            <span class="overview-label">EDGE SERVERS</span>
+            <strong>8</strong>
+            <span class="overview-foot">Across three strategies</span>
+          </article>
+          <article class="overview-card">
+            <span class="overview-label">HOST TELEMETRY</span>
+            <strong>Live</strong>
+            <span class="overview-foot">CPU, memory, and network</span>
+          </article>
+        </section>
+
+        <section class="strategy-section">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">STRATEGY PERFORMANCE</p>
+              <h3>Live comparison</h3>
+            </div>
+          </div>
+          <div class="strategy-grid">
+            <article class="strategy-card" data-plan="Plan A (FailLite)">
+              <div class="strategy-heading">
+                <span class="strategy-icon icon-a">A</span>
+                <div><h4>FailLite</h4><p>Proactive failover</p></div>
+              </div>
+              <div class="metric-grid">
+                <div><span>MTTR</span><strong data-metric="mttr_ms">0.0 ms</strong></div>
+                <div><span>Data loss</span><strong data-metric="data_loss_pct">0.0%</strong></div>
+                <div><span>Energy</span><strong data-metric="energy_joules">0 J</strong></div>
+              </div>
+              <canvas class="node-chart" aria-label="FailLite node stress and health"></canvas>
+            </article>
+            <article class="strategy-card" data-plan="Plan B (Pre-Planned)">
+              <div class="strategy-heading">
+                <span class="strategy-icon icon-b">B</span>
+                <div><h4>Pre-Planned</h4><p>Static route selection</p></div>
+              </div>
+              <div class="metric-grid">
+                <div><span>MTTR</span><strong data-metric="mttr_ms">0.0 ms</strong></div>
+                <div><span>Data loss</span><strong data-metric="data_loss_pct">0.0%</strong></div>
+                <div><span>Energy</span><strong data-metric="energy_joules">0 J</strong></div>
+              </div>
+              <canvas class="node-chart" aria-label="Pre-Planned node stress and health"></canvas>
+            </article>
+            <article class="strategy-card" data-plan="Plan C (CERO)">
+              <div class="strategy-heading">
+                <span class="strategy-icon icon-c">C</span>
+                <div><h4>CERO</h4><p>Resilient learned routing</p></div>
+              </div>
+              <div class="metric-grid">
+                <div><span>MTTR</span><strong data-metric="mttr_ms">0.0 ms</strong></div>
+                <div><span>Data loss</span><strong data-metric="data_loss_pct">0.0%</strong></div>
+                <div><span>Energy</span><strong data-metric="energy_joules">0 J</strong></div>
+              </div>
+              <canvas class="node-chart" aria-label="CERO node stress and health"></canvas>
+            </article>
+          </div>
+        </section>
+
+        <section class="charts-section">
+          <div class="section-heading">
+            <div><p class="eyebrow">SIMULATION HISTORY</p><h3>Performance over time</h3></div>
+          </div>
+          <div class="chart-grid">
+            <article class="chart-card">
+              <h4>Key-task completion rate</h4>
+              <canvas id="key-chart" aria-label="Key-task completion rate over time"></canvas>
+            </article>
+            <article class="chart-card">
+              <h4>Cumulative data loss</h4>
+              <canvas id="loss-chart" aria-label="Cumulative data loss over time"></canvas>
+            </article>
+            <article class="chart-card">
+              <h4>Host CPU and memory</h4>
+              <canvas id="host-chart" aria-label="Host CPU and memory usage over time"></canvas>
+            </article>
+            <article class="chart-card">
+              <h4>Host network activity</h4>
+              <canvas id="network-chart" aria-label="Host network packets per second over time"></canvas>
+            </article>
+          </div>
+          <p class="telemetry-note">Host telemetry shows this computer's CPU, memory, and network activity; it does not change simulated task arrivals.</p>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

@@ -3,6 +3,5 @@ numpy
 pandas
 scipy
 torch
-streamlit
-plotly
+flask
 psutil

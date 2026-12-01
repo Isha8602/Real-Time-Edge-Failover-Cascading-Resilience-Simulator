@@ -1,146 +1,369 @@
-﻿import copy
+import copy
+import csv
+import io
+import os
+import threading
 import time
+from pathlib import Path
+
 import numpy as np
-import pandas as pd
-import plotly.graph_objects as go
-import streamlit as st
+from flask import Flask, jsonify, request, send_from_directory
 
 from edge_env import EdgeCascadeEnv
+from live_telemetry import LiveSystemAdapter
 from plan_a_faillite import PlanA_FailLite
 from plan_b_preplanned import PlanB_PrePlannedRoute
 from plan_c_cero import PlanC_CERO
 
-st.set_page_config(page_title="COSC 5756 Real-Time Edge Failover", layout="wide")
-st.title("Real-Time Edge Failover & Cascading Resilience Simulator")
-st.caption("Modular Live Comparison: Plan A (FailLite) | Plan B (Pre-Planned Route) | Plan C (CERO)")
 
-def init_simulation(seed: int = 42):
+ROOT = Path(__file__).resolve().parent
+PLAN_NAMES = (
+    "Plan A (FailLite)",
+    "Plan B (Pre-Planned)",
+    "Plan C (CERO)",
+)
+SIR_LABELS = ("Healthy", "Stressed", "Failed")
+HISTORY_FIELDS = [
+    "Tick",
+    "Arrival_Rate",
+    "Host_CPU_%",
+    "Host_RAM_%",
+    "Host_Network_Packets_Per_Sec",
+]
+for plan_name in PLAN_NAMES:
+    HISTORY_FIELDS.extend(
+        [
+            f"{plan_name}_MTTR",
+            f"{plan_name}_Loss",
+            f"{plan_name}_Energy",
+            f"{plan_name}_KR",
+        ]
+    )
+
+
+BATCH_FIELDS = ["Tick", "Arrival_Rate"]
+for plan_name in PLAN_NAMES:
+    BATCH_FIELDS.extend(
+        [
+            f"{plan_name}_MTTR",
+            f"{plan_name}_Loss",
+            f"{plan_name}_Energy",
+            f"{plan_name}_KR",
+        ]
+    )
+
+
+def create_simulation(seed=42):
     envs = {
-        "Plan A (FailLite)": EdgeCascadeEnv(seed=seed, scenario="normal"),
-        "Plan B (Pre-Planned)": EdgeCascadeEnv(seed=seed, scenario="normal"),
-        "Plan C (CERO)": EdgeCascadeEnv(seed=seed, scenario="normal"),
+        plan_name: EdgeCascadeEnv(seed=seed, scenario="normal")
+        for plan_name in PLAN_NAMES
     }
-    with st.spinner("Initializing Plan A (ILP), Plan B (Static), and Plan C (CERO)..."):
-        agents = {
-            "Plan A (FailLite)": PlanA_FailLite(envs["Plan A (FailLite)"]),
-            "Plan B (Pre-Planned)": PlanB_PrePlannedRoute(envs["Plan B (Pre-Planned)"]),
-            "Plan C (CERO)": PlanC_CERO(envs["Plan C (CERO)"]),
+    agents = {
+        PLAN_NAMES[0]: PlanA_FailLite(envs[PLAN_NAMES[0]]),
+        PLAN_NAMES[1]: PlanB_PrePlannedRoute(envs[PLAN_NAMES[1]]),
+        PLAN_NAMES[2]: PlanC_CERO(
+            envs[PLAN_NAMES[2]],
+            weights_path=str(ROOT / "cero_weights.pt"),
+        ),
+    }
+    return envs, agents
+
+
+def run_batch_scenario(scenario_mode, horizon=100, seed=42):
+    envs, agents = create_simulation(seed)
+    history = []
+    surge_ticks = 0
+
+    for tick in range(horizon):
+        if scenario_mode == "single_crash" and tick == 35:
+            for env in envs.values():
+                env.state_sir[0] = 2
+                env.stress[0] = 1.0
+        elif scenario_mode == "combo_crisis" and tick == 35:
+            for env in envs.values():
+                env.state_sir[0] = 2
+                env.stress[0] = 1.0
+            surge_ticks = 25
+
+        arrival_rate = 10.0 if surge_ticks > 0 else 4.0
+        if surge_ticks > 0:
+            surge_ticks -= 1
+
+        base_tasks = envs[PLAN_NAMES[0]].generate_tasks(arrival_rate)
+        row = {"Tick": tick, "Arrival_Rate": arrival_rate}
+        for plan_name, env in envs.items():
+            if plan_name == PLAN_NAMES[2]:
+                agents[plan_name].env = env
+            decisions = agents[plan_name].decide(copy.deepcopy(base_tasks))
+            env.step(decisions)
+            metrics = env.metrics
+            row[f"{plan_name}_MTTR"] = (
+                float(np.mean(metrics["mttr_samples_ms"]))
+                if metrics["mttr_samples_ms"]
+                else 0.0
+            )
+            row[f"{plan_name}_Loss"] = (
+                100.0 * metrics["dropped_tasks"] / max(1, metrics["total_tasks"])
+            )
+            row[f"{plan_name}_Energy"] = metrics["energy_joules"]
+            row[f"{plan_name}_KR"] = (
+                100.0
+                * metrics["key_tasks_completed"]
+                / max(1, metrics["key_tasks_total"])
+            )
+        history.append(row)
+
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=BATCH_FIELDS)
+    writer.writeheader()
+    writer.writerows(history)
+    return output.getvalue()
+
+
+class SimulationService:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.tick_delay = 0.12
+        self._reset_locked()
+        self.worker = threading.Thread(target=self._run, daemon=True)
+        self.worker.start()
+
+    def _reset_locked(self):
+        self.envs, self.agents = create_simulation()
+        self.tick = 0
+        self.history = []
+        self.running = False
+        self.surge_ticks = 0
+        self.manual_crash_node = None
+        self.telemetry = LiveSystemAdapter()
+
+    def reset(self):
+        with self.lock:
+            self._reset_locked()
+            return self._state_locked()
+
+    def set_running(self, running):
+        with self.lock:
+            self.running = running
+            return self._state_locked()
+
+    def set_speed(self, delay):
+        with self.lock:
+            self.tick_delay = delay
+            return self._state_locked()
+
+    def crash_node(self, node):
+        with self.lock:
+            self.manual_crash_node = node
+            return self._state_locked()
+
+    def trigger_surge(self, combo=False):
+        with self.lock:
+            self.surge_ticks = 25 if combo else 20
+            if combo:
+                self.manual_crash_node = 0
+            return self._state_locked()
+
+    def _step_locked(self):
+        if self.manual_crash_node is not None:
+            node = self.manual_crash_node
+            for env in self.envs.values():
+                env.state_sir[node] = 2
+                env.stress[node] = 1.0
+            self.manual_crash_node = None
+
+        arrival_rate = 10.0 if self.surge_ticks > 0 else 4.0
+        if self.surge_ticks > 0:
+            self.surge_ticks -= 1
+
+        host_cpu, host_ram, packets_per_second = (
+            self.telemetry.sample_host_metrics()
+        )
+        base_tasks = self.envs[PLAN_NAMES[0]].generate_tasks(arrival_rate)
+        row = {
+            "Tick": self.tick,
+            "Arrival_Rate": arrival_rate,
+            "Host_CPU_%": host_cpu * 100.0,
+            "Host_RAM_%": host_ram * 100.0,
+            "Host_Network_Packets_Per_Sec": packets_per_second,
         }
-    st.session_state.envs = envs
-    st.session_state.agents = agents
-    st.session_state.tick = 0
-    st.session_state.history = []
-    st.session_state.running = False
-    st.session_state.surge_ticks = 0
-    st.session_state.manual_crash_node = None
 
-if "envs" not in st.session_state:
-    init_simulation()
+        for plan_name, env in self.envs.items():
+            if plan_name == PLAN_NAMES[2]:
+                self.agents[plan_name].env = env
+            decisions = self.agents[plan_name].decide(copy.deepcopy(base_tasks))
+            env.step(decisions)
+            metrics = env.metrics
+            row[f"{plan_name}_MTTR"] = (
+                float(np.mean(metrics["mttr_samples_ms"]))
+                if metrics["mttr_samples_ms"]
+                else 0.0
+            )
+            row[f"{plan_name}_Loss"] = (
+                100.0 * metrics["dropped_tasks"] / max(1, metrics["total_tasks"])
+            )
+            row[f"{plan_name}_Energy"] = metrics["energy_joules"]
+            row[f"{plan_name}_KR"] = (
+                100.0
+                * metrics["key_tasks_completed"]
+                / max(1, metrics["key_tasks_total"])
+            )
 
-with st.sidebar:
-    st.header("Playback Controls")
-    c1, c2 = st.columns(2)
-    if c1.button("▶ Start", use_container_width=True):
-        st.session_state.running = True
-    if c2.button("⏸ Pause", use_container_width=True):
-        st.session_state.running = False
-    if st.button("🔄 Reset", use_container_width=True):
-        init_simulation()
-        st.rerun()
+        self.history.append(row)
+        self.tick += 1
 
-    tick_delay = st.slider("Tick Speed (sec / slot)", 0.05, 0.50, 0.12, 0.01)
+    def _run(self):
+        while not self.stop_event.is_set():
+            with self.lock:
+                delay = self.tick_delay
+            if self.stop_event.wait(delay):
+                break
+            with self.lock:
+                if self.running:
+                    self._step_locked()
 
-    st.divider()
-    st.header("Live Fault Injection")
-    target_node = st.selectbox("Select Edge Server", list(range(8)), format_func=lambda x: f"Edge Server {x}")
-    if st.button("💥 Crash Selected Server", use_container_width=True):
-        st.session_state.manual_crash_node = target_node
-    if st.button("⚡ Traffic Surge (20 slots)", use_container_width=True):
-        st.session_state.surge_ticks = 20
-    if st.button("🔥 Combo Crisis (Node 0 + Surge)", use_container_width=True):
-        st.session_state.manual_crash_node = 0
-        st.session_state.surge_ticks = 25
+    def state(self):
+        with self.lock:
+            return self._state_locked()
 
-    if st.session_state.history:
-        st.divider()
-        csv_data = pd.DataFrame(st.session_state.history).to_csv(index=False).encode("utf-8")
-        st.download_button("📥 Export Live Metrics (CSV)", csv_data, "realtime_failover_log.csv", "text/csv", use_container_width=True)
+    def _state_locked(self):
+        plans = {}
+        for plan_name, env in self.envs.items():
+            metrics = env.metrics
+            plans[plan_name] = {
+                "mttr_ms": (
+                    float(np.mean(metrics["mttr_samples_ms"]))
+                    if metrics["mttr_samples_ms"]
+                    else 0.0
+                ),
+                "data_loss_pct": (
+                    100.0
+                    * metrics["dropped_tasks"]
+                    / max(1, metrics["total_tasks"])
+                ),
+                "energy_joules": metrics["energy_joules"],
+                "key_completion_pct": (
+                    100.0
+                    * metrics["key_tasks_completed"]
+                    / max(1, metrics["key_tasks_total"])
+                ),
+                "nodes": [
+                    {
+                        "stress": float(env.stress[node]),
+                        "status": SIR_LABELS[int(env.state_sir[node])],
+                        "queue_length": len(env.queues[node]),
+                    }
+                    for node in range(env.num_edges)
+                ],
+            }
+        return {
+            "tick": self.tick,
+            "running": self.running,
+            "surge_ticks": self.surge_ticks,
+            "arrival_rate": 10.0 if self.surge_ticks > 0 else 4.0,
+            "tick_delay": self.tick_delay,
+            "plans": plans,
+            "history": list(self.history),
+        }
 
-def step_all():
-    envs, agents = st.session_state.envs, st.session_state.agents
-    if st.session_state.manual_crash_node is not None:
-        nid = st.session_state.manual_crash_node
-        for e in envs.values():
-            e.state_sir[nid] = 2
-            e.stress[nid] = 1.0
-        st.session_state.manual_crash_node = None
+    def live_csv(self):
+        with self.lock:
+            output = io.StringIO()
+            writer = csv.DictWriter(output, fieldnames=HISTORY_FIELDS)
+            writer.writeheader()
+            writer.writerows(self.history)
+            return output.getvalue()
 
-    lam = 10.0 if st.session_state.surge_ticks > 0 else 4.0
-    if st.session_state.surge_ticks > 0:
-        st.session_state.surge_ticks -= 1
+    def batch_csvs(self):
+        with self.lock:
+            return {
+                "baseline_log.csv": run_batch_scenario("baseline"),
+                "single_crash_log.csv": run_batch_scenario("single_crash"),
+                "combo_crisis_log.csv": run_batch_scenario("combo_crisis"),
+            }
 
-    base_tasks = envs["Plan A (FailLite)"].generate_tasks(lam)
-    row = {"Tick": st.session_state.tick, "Arrival_Rate": lam}
 
-    for name, env in envs.items():
-        if name == "Plan C (CERO)":
-            agents[name].env = env
-        decisions = agents[name].decide(copy.deepcopy(base_tasks))
-        env.step(decisions)
-        m = env.metrics
-        row[f"{name}_MTTR"] = float(np.mean(m["mttr_samples_ms"])) if m["mttr_samples_ms"] else 0.0
-        row[f"{name}_Loss"] = 100.0 * m["dropped_tasks"] / max(1, m["total_tasks"])
-        row[f"{name}_Energy"] = m["energy_joules"]
-        row[f"{name}_KR"] = 100.0 * m["key_tasks_completed"] / max(1, m["key_tasks_total"])
+def create_app(simulation=None):
+    app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
+    service = simulation or SimulationService()
+    app.config["SIMULATION_SERVICE"] = service
 
-    st.session_state.history.append(row)
-    st.session_state.tick += 1
+    @app.get("/")
+    def index():
+        return send_from_directory(app.static_folder, "index.html")
 
-if st.session_state.running:
-    step_all()
+    @app.get("/api/state")
+    def get_state():
+        return jsonify(service.state())
 
-st.info(f"**Time Slot:** {st.session_state.tick} | **Traffic Load:** {'SURGE (λ=10.0)' if st.session_state.surge_ticks > 0 else 'Normal (λ=4.0)'}")
+    @app.post("/api/reset")
+    def reset():
+        return jsonify(service.reset())
 
-cols = st.columns(3)
-sir_colors = {0: "#2ecc71", 1: "#f39c12", 2: "#e74c3c"}
-sir_labels = {0: "Healthy", 1: "Stressed", 2: "FAILED"}
+    @app.post("/api/start")
+    def start():
+        return jsonify(service.set_running(True))
 
-for idx, (name, env) in enumerate(st.session_state.envs.items()):
-    with cols[idx]:
-        st.subheader(name)
-        m = env.metrics
-        m1, m2, m3 = st.columns(3)
-        m1.metric("MTTR", f"{np.mean(m['mttr_samples_ms']) if m['mttr_samples_ms'] else 0.0:.1f} ms")
-        m2.metric("Data Loss", f"{100.0 * m['dropped_tasks'] / max(1, m['total_tasks']):.1f}%")
-        m3.metric("Energy", f"{m['energy_joules']:.0f} J")
+    @app.post("/api/pause")
+    def pause():
+        return jsonify(service.set_running(False))
 
-        fig = go.Figure(go.Bar(
-            x=[f"N{i}" for i in range(8)],
-            y=env.stress,
-            marker_color=[sir_colors[s] for s in env.state_sir],
-            text=[f"{sir_labels[s]}<br>Q:{len(env.queues[i])}" for i, s in enumerate(env.state_sir)],
-            textposition="auto",
-        ))
-        fig.update_layout(height=230, margin=dict(l=10, r=10, t=10, b=10), yaxis=dict(range=[0, 1.05], title="Stress (σ)"))
-        st.plotly_chart(fig, use_container_width=True, key=f"bar_{name}_{st.session_state.tick}")
+    @app.post("/api/speed")
+    def set_speed():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="Request body must be a JSON object."), 400
+        delay = body.get("seconds")
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)):
+            return jsonify(error="Speed must be a number of seconds."), 400
+        if not 0.05 <= delay <= 0.50:
+            return jsonify(error="Speed must be between 0.05 and 0.50 seconds."), 400
+        return jsonify(service.set_speed(float(delay)))
 
-if st.session_state.history:
-    df = pd.DataFrame(st.session_state.history)
-    c_left, c_right = st.columns(2)
-    with c_left:
-        fig_kr = go.Figure()
-        for name in st.session_state.envs:
-            fig_kr.add_trace(go.Scatter(x=df["Tick"], y=df[f"{name}_KR"], mode="lines", name=name))
-        fig_kr.update_layout(title="Key-Task Completion Rate (%)", height=270, yaxis=dict(range=[0, 105]))
-        st.plotly_chart(fig_kr, use_container_width=True, key=f"kr_{st.session_state.tick}")
+    @app.post("/api/crash")
+    def crash():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="Request body must be a JSON object."), 400
+        node = body.get("node")
+        if isinstance(node, bool) or not isinstance(node, int) or not 0 <= node < 8:
+            return jsonify(error="Node must be an integer from 0 to 7."), 400
+        return jsonify(service.crash_node(node))
 
-    with c_right:
-        fig_loss = go.Figure()
-        for name in st.session_state.envs:
-            fig_loss.add_trace(go.Scatter(x=df["Tick"], y=df[f"{name}_Loss"], mode="lines", name=name))
-        fig_loss.update_layout(title="Cumulative Data Loss (%)", height=270)
-        st.plotly_chart(fig_loss, use_container_width=True, key=f"loss_{st.session_state.tick}")
+    @app.post("/api/surge")
+    def surge():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify(error="Request body must be a JSON object."), 400
+        combo = body.get("combo", False)
+        if not isinstance(combo, bool):
+            return jsonify(error="Combo must be true or false."), 400
+        return jsonify(service.trigger_surge(combo))
 
-if st.session_state.running:
-    time.sleep(tick_delay)
-    st.rerun()
+    @app.get("/api/export/live")
+    def export_live():
+        return (
+            service.live_csv(),
+            200,
+            {
+                "Content-Type": "text/csv; charset=utf-8",
+                "Content-Disposition": 'attachment; filename="realtime_failover_log.csv"',
+            },
+        )
+
+    @app.post("/api/export/scenarios")
+    def export_scenarios():
+        return jsonify(service.batch_csvs())
+
+    return app
+
+
+if __name__ == "__main__":
+    application = create_app()
+    application.run(
+        host=os.environ.get("REALTIME_HOST", "127.0.0.1"),
+        port=int(os.environ.get("REALTIME_PORT", "5000")),
+        threaded=True,
+        use_reloader=False,
+    )

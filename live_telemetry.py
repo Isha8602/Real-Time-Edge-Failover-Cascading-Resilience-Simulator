@@ -17,13 +17,8 @@ class LiveSystemAdapter:
         self.last_time = time.time()
         self.task_counter = 0
 
-    def sample(self, slot: int) -> Tuple[List[Task], float, float]:
-        """
-        Samples live host metrics and returns:
-          - tasks: List[Task] scaled from live network packet rate & CPU load
-          - host_cpu_norm: float in [0.0, 1.0]
-          - host_ram_norm: float in [0.0, 1.0]
-        """
+    def sample_host_metrics(self) -> Tuple[float, float, float]:
+        """Return normalized CPU/RAM usage and network packets per second."""
         now = time.time()
         dt = max(0.05, now - self.last_time)
         net = psutil.net_io_counters()
@@ -35,6 +30,16 @@ class LiveSystemAdapter:
 
         host_cpu_norm = psutil.cpu_percent(interval=None) / 100.0
         host_ram_norm = psutil.virtual_memory().percent / 100.0
+        return host_cpu_norm, host_ram_norm, pkt_rate
+
+    def sample(self, slot: int) -> Tuple[List[Task], float, float]:
+        """
+        Samples live host metrics and returns:
+          - tasks: List[Task] scaled from live network packet rate & CPU load
+          - host_cpu_norm: float in [0.0, 1.0]
+          - host_ram_norm: float in [0.0, 1.0]
+        """
+        host_cpu_norm, host_ram_norm, pkt_rate = self.sample_host_metrics()
 
         # Map live packet rate and CPU activity into 2..14 incoming tasks per slot
         num_tasks = int(min(14, max(2, round(pkt_rate / 40.0) + int(host_cpu_norm * 6))))
